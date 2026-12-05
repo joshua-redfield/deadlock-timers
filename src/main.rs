@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -108,6 +110,29 @@ enum RemoteCommand {
     Rift,
 }
 
+// Represents UI-triggered timer mutations sent to the background timer worker thread.
+#[derive(Debug, Clone)]
+enum TimerControl {
+    Remote(RemoteCommand),
+    AdjustTime(f32),
+    AddDynamic {
+        offset_sec: f32,
+        title: String,
+        detail: String,
+        cat: Category,
+    },
+    UpdatePrefs(SavedPrefs),
+}
+
+// Carries a read-only snapshot of live match state from the timer worker thread to the egui UI.
+#[derive(Debug, Clone)]
+struct TimerSnapshot {
+    running: bool,
+    match_time_sec: f32,
+    mid_boss_kills: u32,
+    events: Vec<GameEvent>,
+}
+
 // Builds the Unix domain socket path inside XDG_RUNTIME_DIR, falling back to /tmp when unset.
 fn socket_file_path() -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -127,9 +152,8 @@ fn send_remote_command(cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Spawns a background thread that listens on the Unix socket, parses commands, and wakes egui to redraw.
-fn spawn_control_listener(ctx: egui::Context) -> Receiver<RemoteCommand> {
-    let (tx, rx) = mpsc::channel::<RemoteCommand>();
+// Spawns a background thread that listens on the Unix socket and exits cleanly when shutdown is signaled.
+fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBool>) {
     thread::spawn(move || {
         let sock_path = socket_file_path();
         // Remove any leftover socket file from a previous run so bind does not fail with address in use.
@@ -143,33 +167,44 @@ fn spawn_control_listener(ctx: egui::Context) -> Receiver<RemoteCommand> {
             return;
         };
 
+        // Use a short read timeout so the listener checks the shutdown flag without blocking exit forever.
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+
         let mut buf = [0_u8; 64];
-        while let Ok((len, _)) = socket.recv_from(&mut buf) {
-            // Normalize whitespace and casing so CLI invocations like "Mid_Boss\n" still match cleanly.
-            let cmd = std::str::from_utf8(&buf[..len])
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let parsed = match cmd.as_str() {
-                "start" => Some(RemoteCommand::Start),
-                "pause" | "stop" => Some(RemoteCommand::Pause),
-                "toggle" => Some(RemoteCommand::Toggle),
-                "reset" => Some(RemoteCommand::Reset),
-                "mid_boss" | "midboss" => Some(RemoteCommand::MidBoss),
-                "sinners" => Some(RemoteCommand::Sinners),
-                "t3" => Some(RemoteCommand::T3),
-                "t2" => Some(RemoteCommand::T2),
-                "rift" => Some(RemoteCommand::Rift),
-                _ => None,
-            };
-            if let Some(remote_cmd) = parsed {
-                let _ = tx.send(remote_cmd);
-                // Force a frame update immediately even if the timer window is unfocused or paused.
-                ctx.request_repaint();
+        while !shutdown.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buf) {
+                Ok((len, _)) => {
+                    // Normalize whitespace and casing so CLI invocations like "Mid_Boss\n" still match cleanly.
+                    let cmd = std::str::from_utf8(&buf[..len])
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let parsed = match cmd.as_str() {
+                        "start" => Some(RemoteCommand::Start),
+                        "pause" | "stop" => Some(RemoteCommand::Pause),
+                        "toggle" => Some(RemoteCommand::Toggle),
+                        "reset" => Some(RemoteCommand::Reset),
+                        "mid_boss" | "midboss" => Some(RemoteCommand::MidBoss),
+                        "sinners" => Some(RemoteCommand::Sinners),
+                        "t3" => Some(RemoteCommand::T3),
+                        "t2" => Some(RemoteCommand::T2),
+                        "rift" => Some(RemoteCommand::Rift),
+                        _ => None,
+                    };
+                    if let Some(remote_cmd) = parsed {
+                        let _ = timer_tx.send(TimerControl::Remote(remote_cmd));
+                    }
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
             }
         }
+
+        // Clean up the socket file on exit so stale sockets are not left behind in runtime_dir.
+        let _ = fs::remove_file(&sock_path);
     });
-    rx
 }
 
 // Resolves ~/.config/deadlock_timers/prefs.txt using XDG_CONFIG_HOME or HOME with a /tmp fallback.
@@ -242,7 +277,7 @@ fn load_prefs() -> SavedPrefs {
 }
 
 // Writes all current preferences out to prefs.txt, creating parent directories if needed.
-fn save_prefs(prefs: &SavedPrefs) {
+fn write_prefs_to_disk(prefs: &SavedPrefs) {
     let path = config_file_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -271,6 +306,21 @@ fn save_prefs(prefs: &SavedPrefs) {
     lines.push(format!("volume={}", prefs.volume));
 
     let _ = fs::write(path, lines.join("\n") + "\n");
+}
+
+// Spawns a dedicated background worker thread so preference disk writes never block the UI thread.
+fn spawn_prefs_worker() -> Sender<SavedPrefs> {
+    let (tx, rx) = mpsc::channel::<SavedPrefs>();
+    thread::spawn(move || {
+        while let Ok(mut latest) = rx.recv() {
+            // Drain any queued newer preference updates so only the most recent state is written.
+            while let Ok(newer) = rx.try_recv() {
+                latest = newer;
+            }
+            write_prefs_to_disk(&latest);
+        }
+    });
+    tx
 }
 
 // Converts non-negative seconds into a zero-padded MM:SS string for clocks and countdowns.
@@ -331,8 +381,8 @@ fn make_tone(freq: f32, ms: u64, gain: f32) -> impl Source<Item = f32> {
         .amplify(gain)
 }
 
-// Runs rodio audio playback on a dedicated background thread so UI frames never block on sound output.
-fn spawn_audio_thread() -> Sender<AudioCommand> {
+// Runs rodio audio playback on a background thread and stops cleanly when shutdown is requested.
+fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
     thread::spawn(move || {
         let Ok((_stream, stream_handle)) = OutputStream::try_default() else {
@@ -340,24 +390,30 @@ fn spawn_audio_thread() -> Sender<AudioCommand> {
             return;
         };
 
-        while let Ok(cmd) = rx.recv() {
-            if let Ok(sink) = Sink::try_new(&stream_handle) {
-                sink.set_volume(cmd.volume);
-                match cmd.cue {
-                    CueType::PreWarn60 => {
-                        sink.append(make_tone(523.25, 140, 0.25));
-                    }
-                    CueType::PreWarn30 => {
-                        // Use a low-frequency tone with 0.0 gain for silence because SineWave::new(0.0) panics.
-                        sink.append(make_tone(659.25, 110, 0.30));
-                        sink.append(make_tone(110.0, 50, 0.0));
-                        sink.append(make_tone(783.99, 140, 0.30));
-                    }
-                    CueType::Spawn => {
-                        sink.append(make_tone(1046.50, 220, 0.35));
+        while !shutdown.load(Ordering::Relaxed) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => {
+                    if let Ok(sink) = Sink::try_new(&stream_handle) {
+                        sink.set_volume(cmd.volume);
+                        match cmd.cue {
+                            CueType::PreWarn60 => {
+                                sink.append(make_tone(523.25, 140, 0.25));
+                            }
+                            CueType::PreWarn30 => {
+                                // Use a low-frequency tone with 0.0 gain for silence because SineWave::new(0.0) panics.
+                                sink.append(make_tone(659.25, 110, 0.30));
+                                sink.append(make_tone(110.0, 50, 0.0));
+                                sink.append(make_tone(783.99, 140, 0.30));
+                            }
+                            CueType::Spawn => {
+                                sink.append(make_tone(1046.50, 220, 0.35));
+                            }
+                        }
+                        sink.detach();
                     }
                 }
-                sink.detach();
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -421,6 +477,282 @@ fn build_default_schedule() -> Vec<GameEvent> {
     // Sort chronologically so upcoming countdowns and timeline markers render in time order.
     events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
     events
+}
+
+// Holds mutable worker-owned match clock state, schedule events, preferences, and cue tracking.
+struct TimerWorkerState {
+    running: bool,
+    accumulated_sec: f32,
+    clock_epoch: Instant,
+    match_time_sec: f32,
+    events: Vec<GameEvent>,
+    next_dynamic_id: usize,
+    prefs: SavedPrefs,
+    fired_cues: HashSet<(usize, u8)>,
+    mid_boss_kills: u32,
+}
+
+impl TimerWorkerState {
+    // Initializes worker-owned match state from saved preferences and the default event schedule.
+    fn new(start_immediately: bool, prefs: SavedPrefs) -> Self {
+        let now = Instant::now();
+        Self {
+            running: start_immediately,
+            accumulated_sec: 0.0,
+            clock_epoch: now,
+            match_time_sec: 0.0,
+            events: build_default_schedule(),
+            next_dynamic_id: 10_000,
+            prefs,
+            fired_cues: HashSet::new(),
+            mid_boss_kills: 0,
+        }
+    }
+
+    // Computes total match seconds from real wall time so hidden/unmapped windows keep accurate time.
+    fn sync_match_time(&mut self, now: Instant) {
+        if self.running {
+            let elapsed = now.saturating_duration_since(self.clock_epoch).as_secs_f32();
+            self.match_time_sec = (self.accumulated_sec + elapsed).max(0.0);
+        } else {
+            self.match_time_sec = self.accumulated_sec.max(0.0);
+        }
+    }
+
+    // Starts or resumes the match clock from the current Instant without losing prior accumulated time.
+    fn start_clock(&mut self) {
+        let now = Instant::now();
+        if !self.running {
+            self.clock_epoch = now;
+            self.running = true;
+        }
+        self.sync_match_time(now);
+    }
+
+    // Pauses the match clock and locks elapsed wall time into accumulated_sec.
+    fn pause_clock(&mut self) {
+        let now = Instant::now();
+        if self.running {
+            let elapsed = now.saturating_duration_since(self.clock_epoch).as_secs_f32();
+            self.accumulated_sec = (self.accumulated_sec + elapsed).max(0.0);
+            self.running = false;
+        }
+        self.clock_epoch = now;
+        self.match_time_sec = self.accumulated_sec;
+    }
+
+    // Restores the match clock to 00:00, clears dynamic timers and fired cues, and reloads the base schedule.
+    fn reset_match(&mut self) {
+        let now = Instant::now();
+        self.running = false;
+        self.accumulated_sec = 0.0;
+        self.clock_epoch = now;
+        self.match_time_sec = 0.0;
+        self.fired_cues.clear();
+        self.mid_boss_kills = 0;
+        self.events = build_default_schedule();
+    }
+
+    // Nudges match time by delta seconds and re-enables cues for events moved ahead of the clock.
+    fn adjust_time(&mut self, delta: f32) {
+        let now = Instant::now();
+        if self.running {
+            let elapsed = now.saturating_duration_since(self.clock_epoch).as_secs_f32();
+            self.accumulated_sec = (self.accumulated_sec + elapsed + delta).max(0.0);
+            self.clock_epoch = now;
+        } else {
+            self.accumulated_sec = (self.accumulated_sec + delta).max(0.0);
+        }
+        self.match_time_sec = self.accumulated_sec;
+
+        self.fired_cues.retain(|&(id, _stage)| {
+            self.events
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.time_sec < self.match_time_sec)
+                .unwrap_or(false)
+        });
+    }
+
+    // Adds a custom respawn event offset from the current match clock and re-sorts the event list.
+    fn add_dynamic_timer(
+        &mut self,
+        offset_sec: f32,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        cat: Category,
+    ) {
+        self.events.push(GameEvent::new(
+            self.next_dynamic_id,
+            self.match_time_sec + offset_sec,
+            title,
+            detail,
+            cat,
+        ));
+        self.next_dynamic_id += 1;
+        self.events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
+    }
+
+    // Schedules the next Mid Boss respawn using scaling intervals (7m, 6m, then 5m) and increments kill count.
+    fn log_mid_boss_kill(&mut self) {
+        let mid_respawn = match self.mid_boss_kills {
+            0 => 420.0,
+            1 => 360.0,
+            _ => 300.0,
+        };
+        self.mid_boss_kills += 1;
+        self.add_dynamic_timer(
+            mid_respawn,
+            format!("Mid Boss Respawn (#{})", self.mid_boss_kills + 1),
+            "Rejuvenator pit respawns",
+            Category::UrnRiftMid,
+        );
+    }
+
+    // Applies a control command received from the socket listener or UI buttons.
+    fn apply_control(&mut self, ctrl: TimerControl) {
+        match ctrl {
+            TimerControl::Remote(cmd) => match cmd {
+                RemoteCommand::Start => self.start_clock(),
+                RemoteCommand::Pause => self.pause_clock(),
+                RemoteCommand::Toggle => {
+                    if self.running {
+                        self.pause_clock();
+                    } else {
+                        self.start_clock();
+                    }
+                }
+                RemoteCommand::Reset => self.reset_match(),
+                RemoteCommand::MidBoss => self.log_mid_boss_kill(),
+                RemoteCommand::Sinners => self.add_dynamic_timer(
+                    300.0,
+                    "Sinner's Sacrifice Respawn",
+                    "Punch machines back up",
+                    Category::Jungle,
+                ),
+                RemoteCommand::T3 => self.add_dynamic_timer(
+                    335.0,
+                    "T3 Camp Respawn",
+                    "Large neutral camp respawns",
+                    Category::Jungle,
+                ),
+                RemoteCommand::T2 => self.add_dynamic_timer(
+                    290.0,
+                    "T2 Camp Respawn",
+                    "Medium neutral camp respawns",
+                    Category::Jungle,
+                ),
+                RemoteCommand::Rift => self.add_dynamic_timer(
+                    420.0,
+                    "Next Unstable Rift (~7m)",
+                    "Approximate next Rift spawn",
+                    Category::UrnRiftMid,
+                ),
+            },
+            TimerControl::AdjustTime(delta) => self.adjust_time(delta),
+            TimerControl::AddDynamic {
+                offset_sec,
+                title,
+                detail,
+                cat,
+            } => self.add_dynamic_timer(offset_sec, title, detail, cat),
+            TimerControl::UpdatePrefs(new_prefs) => self.prefs = new_prefs,
+        }
+    }
+
+    // Evaluates 60s, custom warning, and spawn thresholds on the worker thread and emits due audio cues.
+    fn dispatch_due_cues(&mut self, audio_tx: &Sender<AudioCommand>) {
+        if !self.running {
+            return;
+        }
+
+        let triggers: Vec<(usize, u8, CueType)> = self
+            .events
+            .iter()
+            .filter(|ev| self.prefs.enabled_categories.contains(&ev.category))
+            .flat_map(|ev| {
+                let remaining = ev.time_sec - self.match_time_sec;
+                let mut due = Vec::new();
+                if self.prefs.enable_60s_beep
+                    && self.prefs.custom_warn_sec < 55.0
+                    && remaining <= 60.0
+                {
+                    due.push((ev.id, 1, CueType::PreWarn60));
+                }
+                if remaining <= self.prefs.custom_warn_sec {
+                    due.push((ev.id, 2, CueType::PreWarn30));
+                }
+                if self.prefs.enable_spawn_beep && remaining <= 0.0 {
+                    due.push((ev.id, 3, CueType::Spawn));
+                }
+                due
+            })
+            .collect();
+
+        for (event_id, stage, cue) in triggers {
+            if self.fired_cues.insert((event_id, stage)) {
+                let _ = audio_tx.send(AudioCommand {
+                    cue,
+                    volume: self.prefs.volume,
+                });
+            }
+        }
+    }
+
+    // Builds a lightweight snapshot for the UI thread to render clocks, timeline markers, and event cards.
+    fn snapshot(&self) -> TimerSnapshot {
+        TimerSnapshot {
+            running: self.running,
+            match_time_sec: self.match_time_sec,
+            mid_boss_kills: self.mid_boss_kills,
+            events: self.events.clone(),
+        }
+    }
+}
+
+// Spawns a worker thread that advances the clock, dispatches cues, and wakes egui reliably while running.
+fn spawn_timer_worker(
+    ctx: egui::Context,
+    start_immediately: bool,
+    initial_prefs: SavedPrefs,
+    audio_tx: Sender<AudioCommand>,
+    shutdown: Arc<AtomicBool>,
+) -> (Sender<TimerControl>, Receiver<TimerSnapshot>) {
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<TimerControl>();
+    let (snap_tx, snap_rx) = mpsc::channel::<TimerSnapshot>();
+
+    thread::spawn(move || {
+        let mut state = TimerWorkerState::new(start_immediately, initial_prefs);
+        state.sync_match_time(Instant::now());
+        let _ = snap_tx.send(state.snapshot());
+        ctx.request_repaint();
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let mut mutated = false;
+            while let Ok(ctrl) = ctrl_rx.try_recv() {
+                state.apply_control(ctrl);
+                mutated = true;
+            }
+
+            let now = Instant::now();
+            let prev_time = state.match_time_sec;
+            state.sync_match_time(now);
+            if state.running && (state.match_time_sec - prev_time) > 0.0 {
+                mutated = true;
+            }
+
+            state.dispatch_due_cues(&audio_tx);
+
+            if mutated {
+                let _ = snap_tx.send(state.snapshot());
+                ctx.request_repaint();
+            }
+
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    (ctrl_tx, snap_rx)
 }
 
 // Picks card background, border stroke, and countdown color based on whether an event is due or imminent.
@@ -493,215 +825,85 @@ fn apply_modern_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-// Holds all live match state, event schedules, user preferences, and background channel endpoints.
+// Holds UI-side state, worker channels, and the shared shutdown flag for clean exit.
 struct DeadlockTimerApp {
-    running: bool,
-    match_time_sec: f32,
-    last_tick: Instant,
-    events: Vec<GameEvent>,
-    next_dynamic_id: usize,
+    snapshot: TimerSnapshot,
     prefs: SavedPrefs,
-    fired_cues: HashSet<(usize, u8)>,
+    timer_tx: Sender<TimerControl>,
+    snapshot_rx: Receiver<TimerSnapshot>,
+    prefs_tx: Sender<SavedPrefs>,
     audio_tx: Sender<AudioCommand>,
-    control_rx: Receiver<RemoteCommand>,
-    mid_boss_kills: u32,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl DeadlockTimerApp {
-    // Initializes theme styling, saved preferences, schedule data, audio worker, and socket listener.
-    fn new(cc: &eframe::CreationContext<'_>, start_immediately: bool) -> Self {
+    // Starts worker threads with a shared shutdown flag, then initializes UI state.
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_immediately: bool,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
         apply_modern_theme(&cc.egui_ctx);
+        let prefs = load_prefs();
+        let audio_tx = spawn_audio_thread(Arc::clone(&shutdown));
+        let prefs_tx = spawn_prefs_worker();
+        let (timer_tx, snapshot_rx) = spawn_timer_worker(
+            cc.egui_ctx.clone(),
+            start_immediately,
+            prefs.clone(),
+            audio_tx.clone(),
+            Arc::clone(&shutdown),
+        );
+        spawn_control_listener(timer_tx.clone(), Arc::clone(&shutdown));
 
         Self {
-            running: start_immediately,
-            match_time_sec: 0.0,
-            last_tick: Instant::now(),
-            events: build_default_schedule(),
-            next_dynamic_id: 10_000,
-            prefs: load_prefs(),
-            fired_cues: HashSet::new(),
-            audio_tx: spawn_audio_thread(),
-            control_rx: spawn_control_listener(cc.egui_ctx.clone()),
-            mid_boss_kills: 0,
+            snapshot: TimerSnapshot {
+                running: start_immediately,
+                match_time_sec: 0.0,
+                mid_boss_kills: 0,
+                events: build_default_schedule(),
+            },
+            prefs,
+            timer_tx,
+            snapshot_rx,
+            prefs_tx,
+            audio_tx,
+            shutdown,
         }
     }
 
-    // Refreshes last_tick right before starting so idle time while paused never jumps the match clock.
-    fn start_clock(&mut self) {
-        self.last_tick = Instant::now();
-        self.running = true;
-    }
-
-    // Restores the match clock to 00:00, clears dynamic timers and fired cues, and reloads the base schedule.
-    fn reset_match(&mut self) {
-        self.running = false;
-        self.last_tick = Instant::now();
-        self.match_time_sec = 0.0;
-        self.fired_cues.clear();
-        self.mid_boss_kills = 0;
-        self.events = build_default_schedule();
-    }
-
-    // Schedules the next Mid Boss respawn using scaling intervals (7m, 6m, then 5m) and increments kill count.
-    fn log_mid_boss_kill(&mut self) {
-        let mid_respawn = match self.mid_boss_kills {
-            0 => 420.0,
-            1 => 360.0,
-            _ => 300.0,
-        };
-        self.mid_boss_kills += 1;
-        self.add_dynamic_timer(
-            mid_respawn,
-            format!("Mid Boss Respawn (#{})", self.mid_boss_kills + 1),
-            "Rejuvenator pit respawns",
-            Category::UrnRiftMid,
-        );
-    }
-
-    // Executes a parsed socket command against the timer state or dynamic respawn helpers.
-    fn apply_remote_command(&mut self, cmd: RemoteCommand) {
-        match cmd {
-            RemoteCommand::Start => self.start_clock(),
-            RemoteCommand::Pause => self.running = false,
-            RemoteCommand::Toggle => {
-                if self.running {
-                    self.running = false;
-                } else {
-                    self.start_clock();
-                }
-            }
-            RemoteCommand::Reset => self.reset_match(),
-            RemoteCommand::MidBoss => self.log_mid_boss_kill(),
-            RemoteCommand::Sinners => self.add_dynamic_timer(
-                300.0,
-                "Sinner's Sacrifice Respawn",
-                "Punch machines back up",
-                Category::Jungle,
-            ),
-            RemoteCommand::T3 => self.add_dynamic_timer(
-                335.0,
-                "T3 Camp Respawn",
-                "Large neutral camp respawns",
-                Category::Jungle,
-            ),
-            RemoteCommand::T2 => self.add_dynamic_timer(
-                290.0,
-                "T2 Camp Respawn",
-                "Medium neutral camp respawns",
-                Category::Jungle,
-            ),
-            RemoteCommand::Rift => self.add_dynamic_timer(
-                420.0,
-                "Next Unstable Rift (~7m)",
-                "Approximate next Rift spawn",
-                Category::UrnRiftMid,
-            ),
+    // Consumes the newest timer snapshot published by the background timer worker.
+    fn poll_snapshot(&mut self) {
+        while let Ok(latest) = self.snapshot_rx.try_recv() {
+            self.snapshot = latest;
         }
     }
 
-    // Drains all queued remote commands from the socket channel and requests a repaint if any arrived.
-    fn poll_remote_commands(&mut self, ctx: &egui::Context) {
-        let mut received = false;
-        while let Ok(cmd) = self.control_rx.try_recv() {
-            self.apply_remote_command(cmd);
-            received = true;
-        }
-        if received {
-            ctx.request_repaint();
-        }
+    // Sends a control command to the background timer worker thread without blocking UI rendering.
+    fn send_control(&self, ctrl: TimerControl) {
+        let _ = self.timer_tx.send(ctrl);
     }
 
-    // Nudges match_time_sec by delta seconds and re-enables cues for events moved ahead of the clock.
-    fn adjust_time(&mut self, delta: f32) {
-        self.match_time_sec = (self.match_time_sec + delta).max(0.0);
-        self.fired_cues.retain(|&(id, _stage)| {
-            self.events
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.time_sec < self.match_time_sec)
-                .unwrap_or(false)
-        });
+    // Syncs updated preferences to the timer worker and queues a non-blocking disk write on the prefs worker.
+    fn persist_prefs(&self) {
+        let _ = self.prefs_tx.send(self.prefs.clone());
+        let _ = self.timer_tx.send(TimerControl::UpdatePrefs(self.prefs.clone()));
     }
+}
 
-    // Adds a custom respawn event offset from the current match clock and re-sorts the event list.
-    fn add_dynamic_timer(
-        &mut self,
-        offset_sec: f32,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-        cat: Category,
-    ) {
-        self.events.push(GameEvent::new(
-            self.next_dynamic_id,
-            self.match_time_sec + offset_sec,
-            title,
-            detail,
-            cat,
-        ));
-        self.next_dynamic_id += 1;
-        self.events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
-    }
-
-    // Sends a tone cue to the audio thread only once per (event_id, stage) pair.
-    fn emit_cue(&mut self, event_id: usize, stage: u8, cue: CueType) {
-        if self.fired_cues.insert((event_id, stage)) {
-            let _ = self.audio_tx.send(AudioCommand {
-                cue,
-                volume: self.prefs.volume,
-            });
-        }
-    }
-
-    // Checks enabled events against 60s, custom warning, and spawn thresholds while the match clock runs.
-    fn check_audio_alerts(&mut self) {
-        if !self.running {
-            return;
-        }
-
-        let triggers: Vec<(usize, u8, CueType)> = self
-            .events
-            .iter()
-            .filter(|ev| self.prefs.enabled_categories.contains(&ev.category))
-            .flat_map(|ev| {
-                let remaining = ev.time_sec - self.match_time_sec;
-                let mut due = Vec::new();
-                if self.prefs.enable_60s_beep
-                    && self.prefs.custom_warn_sec < 55.0
-                    && remaining <= 60.0
-                {
-                    due.push((ev.id, 1, CueType::PreWarn60));
-                }
-                if remaining <= self.prefs.custom_warn_sec {
-                    due.push((ev.id, 2, CueType::PreWarn30));
-                }
-                if self.prefs.enable_spawn_beep && remaining <= 0.0 {
-                    due.push((ev.id, 3, CueType::Spawn));
-                }
-                due
-            })
-            .collect();
-
-        for (event_id, stage, cue) in triggers {
-            self.emit_cue(event_id, stage, cue);
-        }
+impl Drop for DeadlockTimerApp {
+    // Signals background worker threads to stop as soon as the UI app struct is dropped.
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
 impl eframe::App for DeadlockTimerApp {
-    // Advances the match clock, evaluates alerts, schedules periodic redraws, and draws all UI panels.
+    // Drains latest snapshots, schedules a 250ms fallback repaint while running, and draws the UI.
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_remote_commands(ctx);
-
-        let now = Instant::now();
-        // Clamp dt to 0.25s so frame stalls or window focus shifts never cause large clock jumps.
-        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.25);
-        self.last_tick = now;
-
-        if self.running {
-            self.match_time_sec += dt;
-            self.check_audio_alerts();
-            // Redraw roughly every 100ms while running to keep clocks smooth with minimal CPU load.
-            ctx.request_repaint_after(Duration::from_millis(100));
+        self.poll_snapshot();
+        if self.snapshot.running {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -722,13 +924,13 @@ impl eframe::App for DeadlockTimerApp {
                                 .color(egui::Color32::from_rgb(248, 250, 252)),
                         );
                         ui.label(
-                            egui::RichText::new(if self.running {
+                            egui::RichText::new(if self.snapshot.running {
                                 "Match clock running"
                             } else {
                                 "Paused — sync to match horn"
                             })
                             .size(11.5)
-                            .color(if self.running {
+                            .color(if self.snapshot.running {
                                 egui::Color32::from_rgb(74, 222, 128)
                             } else {
                                 egui::Color32::from_rgb(148, 163, 184)
@@ -739,11 +941,11 @@ impl eframe::App for DeadlockTimerApp {
                     ui.add_space(20.0);
 
                     ui.label(
-                        egui::RichText::new(format_mm_ss(self.match_time_sec))
+                        egui::RichText::new(format_mm_ss(self.snapshot.match_time_sec))
                             .size(34.0)
                             .strong()
                             .monospace()
-                            .color(if self.running {
+                            .color(if self.snapshot.running {
                                 egui::Color32::from_rgb(74, 222, 128)
                             } else {
                                 egui::Color32::from_rgb(226, 232, 240)
@@ -752,7 +954,7 @@ impl eframe::App for DeadlockTimerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Reset").clicked() {
-                            self.reset_match();
+                            self.send_control(TimerControl::Remote(RemoteCommand::Reset));
                         }
                         for delta in [5.0, 1.0, -1.0, -5.0] {
                             let label = if delta > 0.0 {
@@ -761,11 +963,11 @@ impl eframe::App for DeadlockTimerApp {
                                 format!("{}s", delta as i32)
                             };
                             if ui.button(label).clicked() {
-                                self.adjust_time(delta);
+                                self.send_control(TimerControl::AdjustTime(delta));
                             }
                         }
 
-                        let toggle_label = if self.running {
+                        let toggle_label = if self.snapshot.running {
                             "⏸ Pause"
                         } else {
                             "▶ Start at Horn"
@@ -773,17 +975,13 @@ impl eframe::App for DeadlockTimerApp {
                         let toggle_btn = egui::Button::new(
                             egui::RichText::new(toggle_label).strong().size(14.0),
                         )
-                        .fill(if self.running {
+                        .fill(if self.snapshot.running {
                             egui::Color32::from_rgb(51, 65, 85)
                         } else {
                             egui::Color32::from_rgb(37, 99, 235)
                         });
                         if ui.add(toggle_btn).clicked() {
-                            if self.running {
-                                self.running = false;
-                            } else {
-                                self.start_clock();
-                            }
+                            self.send_control(TimerControl::Remote(RemoteCommand::Toggle));
                         }
                     });
                 });
@@ -871,7 +1069,7 @@ impl eframe::App for DeadlockTimerApp {
                 });
 
                 if prefs_changed {
-                    save_prefs(&self.prefs);
+                    self.persist_prefs();
                 }
 
                 ui.separator();
@@ -884,7 +1082,7 @@ impl eframe::App for DeadlockTimerApp {
                     );
 
                     // Show the current respawn interval on the Mid Boss button based on prior kills.
-                    let mid_respawn = match self.mid_boss_kills {
+                    let mid_respawn = match self.snapshot.mid_boss_kills {
                         0 => 420.0,
                         1 => 360.0,
                         _ => 300.0,
@@ -896,7 +1094,7 @@ impl eframe::App for DeadlockTimerApp {
                         ))
                         .clicked()
                     {
-                        self.log_mid_boss_kill();
+                        self.send_control(TimerControl::Remote(RemoteCommand::MidBoss));
                     }
 
                     let quick_timers = [
@@ -905,9 +1103,14 @@ impl eframe::App for DeadlockTimerApp {
                         ("T2 Camp (+4:50)", 290.0, "T2 Camp Respawn", "Medium neutral camp respawns", Category::Jungle),
                         ("Rift Cleared (+7:00)", 420.0, "Next Unstable Rift (~7m)", "Approximate next Rift spawn", Category::UrnRiftMid),
                     ];
-                    for (btn_label, offset, title, detail, cat) in quick_timers {
+                    for (btn_label, offset_sec, title, detail, cat) in quick_timers {
                         if ui.button(btn_label).clicked() {
-                            self.add_dynamic_timer(offset, title, detail, cat);
+                            self.send_control(TimerControl::AddDynamic {
+                                offset_sec,
+                                title: title.to_string(),
+                                detail: detail.to_string(),
+                                cat,
+                            });
                         }
                     }
                 });
@@ -945,7 +1148,7 @@ impl eframe::App for DeadlockTimerApp {
                 );
 
                 let window_sec = 600.0;
-                let start_t = self.match_time_sec;
+                let start_t = self.snapshot.match_time_sec;
                 let end_t = start_t + window_sec;
 
                 let first_min = (start_t / 60.0).ceil() as u32;
@@ -970,7 +1173,7 @@ impl eframe::App for DeadlockTimerApp {
                 let mut last_x: Option<f32> = None;
                 let mut stagger_toggle = false;
 
-                for ev in &self.events {
+                for ev in &self.snapshot.events {
                     if !self.prefs.enabled_categories.contains(&ev.category) {
                         continue;
                     }
@@ -1034,11 +1237,11 @@ impl eframe::App for DeadlockTimerApp {
                     ui.set_min_width(ui.available_width());
 
                     let mut shown = 0;
-                    for ev in &self.events {
+                    for ev in &self.snapshot.events {
                         if !self.prefs.enabled_categories.contains(&ev.category) {
                             continue;
                         }
-                        let remaining = ev.time_sec - self.match_time_sec;
+                        let remaining = ev.time_sec - self.snapshot.match_time_sec;
                         // Drop events that passed more than 5 seconds ago so recently triggered items stay visible briefly.
                         if remaining < -5.0 {
                             continue;
@@ -1102,9 +1305,14 @@ impl eframe::App for DeadlockTimerApp {
                 });
         });
     }
+
+    // Sets the shared shutdown flag on window exit so background worker threads terminate cleanly.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
-// Handles CLI socket commands (`msg <cmd>`) before starting the eframe GUI window for match timers.
+// Handles CLI socket commands (`msg <cmd>`) before starting the eframe GUI window with vsync enabled.
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("msg") {
@@ -1120,15 +1328,29 @@ fn main() -> eframe::Result<()> {
     }
 
     let start_immediately = args.iter().any(|arg| arg == "--start");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let app_shutdown = Arc::clone(&shutdown);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 650.0]),
+        //vsync false keeps the application from "Not responding" when focus is lost.
+        vsync: false,
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "Deadlock Timers",
         options,
-        Box::new(move |cc| Ok(Box::new(DeadlockTimerApp::new(cc, start_immediately)))),
-    )
+        Box::new(move |cc| {
+            Ok(Box::new(DeadlockTimerApp::new(
+                cc,
+                start_immediately,
+                app_shutdown,
+            )))
+        }),
+    );
+
+    // Ensure the shutdown flag is always set when run_native returns, even on early exit paths.
+    shutdown.store(true, Ordering::Relaxed);
+    res
 }
