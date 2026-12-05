@@ -1,0 +1,8 @@
+[package]
+name = "deadlock_timers"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.31", features = ["glow"] }
+rodio = { version = "0.20", default-features = false }
