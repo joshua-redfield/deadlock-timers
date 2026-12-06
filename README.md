@@ -1,6 +1,6 @@
 # Deadlock Timers
 
-A lightweight Wayland match timer overlay/companion for Deadlock built in Rust and `egui`, designed for Hyprland with Unix socket IPC and persistent settings.
+A lightweight companion application for tracking match timers in Deadlock.
 
 ## Preview
 
@@ -20,13 +20,14 @@ A lightweight Wayland match timer overlay/companion for Deadlock built in Rust a
 
 ### Build and Run
 1. Clone the repository and build:
-   ```bash
+   ```
    git clone https://github.com/joshua-redfield/deadlock-timers.git
    cd deadlock-timers
    cargo build --release
 
 ## Command line options for keybinds
-```deadlock-timers msg start - starts clock
+```
+deadlock-timers msg start - starts clock
 deadlock-timers msg pause - pauses clock
 deadlock-timers msg stop - stops clock
 deadlock-timers msg toggle - toggles start/stop for clock
