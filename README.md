@@ -9,9 +9,8 @@ A lightweight Wayland match timer overlay/companion for Deadlock built in Rust a
 ## Features
 
 - Real-time match timers for Deadlock
-- Local control via Linux `UnixDatagram` socket IPC
 - Persistent window and timer preferences saved in `prefs.txt`
-- Application sockets to adjust various application functions for keybinds
+- Application sockets to trigger various functions for keybinds
 
 ## Compiling from Source
 
@@ -20,9 +19,9 @@ A lightweight Wayland match timer overlay/companion for Deadlock built in Rust a
 - Wayland / X11 development libraries required by `eframe`/`egui` (on Arch/CachyOS: `wayland`, `libxkbcommon`, `mesa`)
 
 ### Build and Run
-1. Clone the repository:
+1. Clone the repository and build:
    ```bash
-   git clone [https://github.com/joshua-redfield/deadlock-timers.git](https://github.com/joshua-redfield/deadlock-timers.git)
+   git clone https://github.com/joshua-redfield/deadlock-timers.git
    cd deadlock-timers
    cargo build --release
 
