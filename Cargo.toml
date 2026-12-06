@@ -4,5 +4,5 @@ version = "0.2.1"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.31", features = ["glow"] }
-rodio = { version = "0.20", default-features = false }
+eframe = { version = "0.38", features = ["glow"] }
+rodio = "0.19"

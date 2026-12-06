@@ -818,11 +818,11 @@ fn apply_modern_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(59, 130, 246, 80);
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(96, 165, 250));
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 // Holds UI-side state, worker channels, and the shared shutdown flag for clean exit.
@@ -900,13 +900,13 @@ impl Drop for DeadlockTimerApp {
 
 impl eframe::App for DeadlockTimerApp {
     // Drains latest snapshots, schedules a 250ms fallback repaint while running, and draws the UI.
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_snapshot();
         if self.snapshot.running {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
 
             // Render the top match clock header, start/pause button, fine time nudges, and reset button.
@@ -1312,7 +1312,7 @@ impl eframe::App for DeadlockTimerApp {
     }
 }
 
-// Handles CLI socket commands (`msg <cmd>`) before starting the eframe GUI window with vsync enabled.
+// Handles CLI socket commands (`msg <cmd>`) before starting the eframe GUI window.
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("msg") {
@@ -1333,8 +1333,6 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 650.0]),
-        //vsync false keeps the application from "Not responding" when focus is lost.
-        vsync: false,
         ..Default::default()
     };
 
