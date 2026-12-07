@@ -7,13 +7,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Groups match events into broad types so users can filter, color-code, and gate audio alerts together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Category {
     Jungle,
@@ -24,7 +23,6 @@ enum Category {
 }
 
 impl Category {
-    // Lists every event category in display order for UI checkboxes and preference loops.
     fn all() -> &'static [Category] {
         &[
             Category::Jungle,
@@ -35,7 +33,6 @@ impl Category {
         ]
     }
 
-    // Returns the stable key name written to prefs.txt for saving and loading category toggles.
     fn key(&self) -> &'static str {
         match self {
             Category::Jungle => "cat_jungle",
@@ -46,7 +43,6 @@ impl Category {
         }
     }
 
-    // Returns the human-readable label shown next to each category filter checkbox in the UI.
     fn name(&self) -> &'static str {
         match self {
             Category::Jungle => "Jungle & Sinners",
@@ -57,7 +53,6 @@ impl Category {
         }
     }
 
-    // Assigns a distinct accent color for timeline markers, event titles, and active category labels.
     fn color(&self) -> egui::Color32 {
         match self {
             Category::Jungle => egui::Color32::from_rgb(74, 222, 128),
@@ -69,7 +64,6 @@ impl Category {
     }
 }
 
-// Holds user-configurable filter and audio alert settings loaded from and saved to disk.
 #[derive(Debug, Clone)]
 struct SavedPrefs {
     enabled_categories: HashSet<Category>,
@@ -80,7 +74,6 @@ struct SavedPrefs {
 }
 
 impl Default for SavedPrefs {
-    // Builds sensible starter settings with all categories enabled and audio cues turned on at 80% volume.
     fn default() -> Self {
         let mut enabled_categories = HashSet::new();
         for &cat in Category::all() {
@@ -96,7 +89,6 @@ impl Default for SavedPrefs {
     }
 }
 
-// Represents external control actions sent over the Unix socket from CLI commands or Hyprland binds.
 #[derive(Debug, Clone, Copy)]
 enum RemoteCommand {
     Start,
@@ -110,7 +102,6 @@ enum RemoteCommand {
     Rift,
 }
 
-// Represents UI-triggered timer mutations sent to the background timer worker thread.
 #[derive(Debug, Clone)]
 enum TimerControl {
     Remote(RemoteCommand),
@@ -124,7 +115,6 @@ enum TimerControl {
     UpdatePrefs(SavedPrefs),
 }
 
-// Carries a read-only snapshot of live match state from the timer worker thread to the egui UI.
 #[derive(Debug, Clone)]
 struct TimerSnapshot {
     running: bool,
@@ -133,7 +123,6 @@ struct TimerSnapshot {
     events: Vec<GameEvent>,
 }
 
-// Builds the Unix domain socket path inside XDG_RUNTIME_DIR, falling back to /tmp when unset.
 fn socket_file_path() -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -141,7 +130,6 @@ fn socket_file_path() -> PathBuf {
     runtime_dir.join("deadlock_timers.sock")
 }
 
-// Sends a single command string to the running timer instance over its Unix datagram socket.
 fn send_remote_command(cmd: &str) -> Result<(), String> {
     let sock_path = socket_file_path();
     let socket = UnixDatagram::unbound()
@@ -152,11 +140,9 @@ fn send_remote_command(cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Spawns a background thread that listens on the Unix socket and exits cleanly when shutdown is signaled.
 fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBool>) {
     thread::spawn(move || {
         let sock_path = socket_file_path();
-        // Remove any leftover socket file from a previous run so bind does not fail with address in use.
         let _ = fs::remove_file(&sock_path);
 
         let Ok(socket) = UnixDatagram::bind(&sock_path) else {
@@ -167,14 +153,12 @@ fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBo
             return;
         };
 
-        // Use a short read timeout so the listener checks the shutdown flag without blocking exit forever.
         let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
 
         let mut buf = [0_u8; 64];
         while !shutdown.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((len, _)) => {
-                    // Normalize whitespace and casing so CLI invocations like "Mid_Boss\n" still match cleanly.
                     let cmd = std::str::from_utf8(&buf[..len])
                         .unwrap_or("")
                         .trim()
@@ -202,12 +186,10 @@ fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBo
             }
         }
 
-        // Clean up the socket file on exit so stale sockets are not left behind in runtime_dir.
         let _ = fs::remove_file(&sock_path);
     });
 }
 
-// Resolves ~/.config/deadlock_timers/prefs.txt using XDG_CONFIG_HOME or HOME with a /tmp fallback.
 fn config_file_path() -> PathBuf {
     let base_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -217,7 +199,6 @@ fn config_file_path() -> PathBuf {
     base_dir.join("deadlock_timers").join("prefs.txt")
 }
 
-// Parses simple key=value boolean strings from prefs.txt into an Option<bool>.
 fn parse_bool_flag(val: &str) -> Option<bool> {
     match val {
         "1" | "true" => Some(true),
@@ -226,7 +207,6 @@ fn parse_bool_flag(val: &str) -> Option<bool> {
     }
 }
 
-// Reads saved preferences from disk and clamps numeric values to safe ranges while ignoring bad lines.
 fn load_prefs() -> SavedPrefs {
     let mut prefs = SavedPrefs::default();
     let Ok(content) = fs::read_to_string(config_file_path()) else {
@@ -276,7 +256,6 @@ fn load_prefs() -> SavedPrefs {
     prefs
 }
 
-// Writes all current preferences out to prefs.txt, creating parent directories if needed.
 fn write_prefs_to_disk(prefs: &SavedPrefs) {
     let path = config_file_path();
     if let Some(parent) = path.parent() {
@@ -308,12 +287,10 @@ fn write_prefs_to_disk(prefs: &SavedPrefs) {
     let _ = fs::write(path, lines.join("\n") + "\n");
 }
 
-// Spawns a dedicated background worker thread so preference disk writes never block the UI thread.
 fn spawn_prefs_worker() -> Sender<SavedPrefs> {
     let (tx, rx) = mpsc::channel::<SavedPrefs>();
     thread::spawn(move || {
         while let Ok(mut latest) = rx.recv() {
-            // Drain any queued newer preference updates so only the most recent state is written.
             while let Ok(newer) = rx.try_recv() {
                 latest = newer;
             }
@@ -323,13 +300,11 @@ fn spawn_prefs_worker() -> Sender<SavedPrefs> {
     tx
 }
 
-// Converts non-negative seconds into a zero-padded MM:SS string for clocks and countdowns.
 fn format_mm_ss(sec: f32) -> String {
     let total = sec.max(0.0).floor() as u32;
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-// Stores a scheduled or dynamically logged match event along with its pre-formatted timestamp label.
 #[derive(Debug, Clone)]
 struct GameEvent {
     id: usize,
@@ -341,7 +316,6 @@ struct GameEvent {
 }
 
 impl GameEvent {
-    // Creates a GameEvent and pre-formats time_label once so rendering does not reformat every frame.
     fn new(
         id: usize,
         time_sec: f32,
@@ -360,7 +334,6 @@ impl GameEvent {
     }
 }
 
-// Identifies the three audio alert stages an event can reach as the match clock approaches it.
 #[derive(Debug, Clone, Copy)]
 enum CueType {
     PreWarn60,
@@ -368,20 +341,17 @@ enum CueType {
     Spawn,
 }
 
-// Packages an alert cue and the current volume slider level to send to the audio worker thread.
 struct AudioCommand {
     cue: CueType,
     volume: f32,
 }
 
-// Generates a finite sine-wave tone at a given frequency, duration in milliseconds, and amplitude gain.
 fn make_tone(freq: f32, ms: u64, gain: f32) -> impl Source<Item = f32> {
     SineWave::new(freq)
         .take_duration(Duration::from_millis(ms))
         .amplify(gain)
 }
 
-// Runs rodio audio playback on a background thread and stops cleanly when shutdown is requested.
 fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
     thread::spawn(move || {
@@ -400,7 +370,6 @@ fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
                                 sink.append(make_tone(523.25, 140, 0.25));
                             }
                             CueType::PreWarn30 => {
-                                // Use a low-frequency tone with 0.0 gain for silence because SineWave::new(0.0) panics.
                                 sink.append(make_tone(659.25, 110, 0.30));
                                 sink.append(make_tone(110.0, 50, 0.0));
                                 sink.append(make_tone(783.99, 140, 0.30));
@@ -420,7 +389,6 @@ fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
     tx
 }
 
-// Builds the default 60-minute schedule of one-time scaling milestones and repeating spawn timers.
 fn build_default_schedule() -> Vec<GameEvent> {
     let mut events = Vec::new();
     let mut id = 1;
@@ -435,7 +403,6 @@ fn build_default_schedule() -> Vec<GameEvent> {
         id += 1;
     };
 
-    // Add fixed match milestones and objective/creep scaling breakpoints.
     add(2, 0, "T1 Jungle Camps", "Small camps spawn (1:25 respawn after clear)", Category::Jungle);
     add(3, 0, "Boxes & Golden Statues", "Breakables spawn across map (3:00 respawn)", Category::Jungle);
     add(3, 0, "Guardians: 25% Resist", "Down from 50% initial bullet/spirit resist", Category::Objectives);
@@ -451,7 +418,6 @@ fn build_default_schedule() -> Vec<GameEvent> {
     add(30, 0, "Golden Statues: Max Tier", "Statue buffs reach max tier (30 HP / T3 buffs)", Category::Powerups);
     add(35, 0, "Trooper Waves: Every 20s", "Late-game hyper wave cadence", Category::Troopers);
 
-    // Add bridge powerup spawns every five minutes from 05:00 to 60:00.
     for m in (5..=60).step_by(5) {
         add(
             m,
@@ -462,7 +428,6 @@ fn build_default_schedule() -> Vec<GameEvent> {
         );
     }
 
-    // Add Soul Urn spawns every five minutes starting at 10:00, alternating yellow and green lanes.
     for m in (10..=60).step_by(5) {
         let side = if m % 10 == 0 { "YELLOW Lane" } else { "GREEN Lane" };
         add(
@@ -474,12 +439,10 @@ fn build_default_schedule() -> Vec<GameEvent> {
         );
     }
 
-    // Sort chronologically so upcoming countdowns and timeline markers render in time order.
     events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
     events
 }
 
-// Holds mutable worker-owned match clock state, schedule events, preferences, and cue tracking.
 struct TimerWorkerState {
     running: bool,
     accumulated_sec: f32,
@@ -493,7 +456,6 @@ struct TimerWorkerState {
 }
 
 impl TimerWorkerState {
-    // Initializes worker-owned match state from saved preferences and the default event schedule.
     fn new(start_immediately: bool, prefs: SavedPrefs) -> Self {
         let now = Instant::now();
         Self {
@@ -509,7 +471,6 @@ impl TimerWorkerState {
         }
     }
 
-    // Computes total match seconds from real wall time so hidden/unmapped windows keep accurate time.
     fn sync_match_time(&mut self, now: Instant) {
         if self.running {
             let elapsed = now.saturating_duration_since(self.clock_epoch).as_secs_f32();
@@ -519,7 +480,6 @@ impl TimerWorkerState {
         }
     }
 
-    // Starts or resumes the match clock from the current Instant without losing prior accumulated time.
     fn start_clock(&mut self) {
         let now = Instant::now();
         if !self.running {
@@ -529,7 +489,6 @@ impl TimerWorkerState {
         self.sync_match_time(now);
     }
 
-    // Pauses the match clock and locks elapsed wall time into accumulated_sec.
     fn pause_clock(&mut self) {
         let now = Instant::now();
         if self.running {
@@ -541,7 +500,6 @@ impl TimerWorkerState {
         self.match_time_sec = self.accumulated_sec;
     }
 
-    // Restores the match clock to 00:00, clears dynamic timers and fired cues, and reloads the base schedule.
     fn reset_match(&mut self) {
         let now = Instant::now();
         self.running = false;
@@ -553,7 +511,6 @@ impl TimerWorkerState {
         self.events = build_default_schedule();
     }
 
-    // Nudges match time by delta seconds and re-enables cues for events moved ahead of the clock.
     fn adjust_time(&mut self, delta: f32) {
         let now = Instant::now();
         if self.running {
@@ -574,7 +531,6 @@ impl TimerWorkerState {
         });
     }
 
-    // Adds a custom respawn event offset from the current match clock and re-sorts the event list.
     fn add_dynamic_timer(
         &mut self,
         offset_sec: f32,
@@ -593,7 +549,6 @@ impl TimerWorkerState {
         self.events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
     }
 
-    // Schedules the next Mid Boss respawn using scaling intervals (7m, 6m, then 5m) and increments kill count.
     fn log_mid_boss_kill(&mut self) {
         let mid_respawn = match self.mid_boss_kills {
             0 => 420.0,
@@ -609,7 +564,6 @@ impl TimerWorkerState {
         );
     }
 
-    // Applies a control command received from the socket listener or UI buttons.
     fn apply_control(&mut self, ctrl: TimerControl) {
         match ctrl {
             TimerControl::Remote(cmd) => match cmd {
@@ -660,7 +614,6 @@ impl TimerWorkerState {
         }
     }
 
-    // Evaluates 60s, custom warning, and spawn thresholds on the worker thread and emits due audio cues.
     fn dispatch_due_cues(&mut self, audio_tx: &Sender<AudioCommand>) {
         if !self.running {
             return;
@@ -699,7 +652,6 @@ impl TimerWorkerState {
         }
     }
 
-    // Builds a lightweight snapshot for the UI thread to render clocks, timeline markers, and event cards.
     fn snapshot(&self) -> TimerSnapshot {
         TimerSnapshot {
             running: self.running,
@@ -710,21 +662,20 @@ impl TimerWorkerState {
     }
 }
 
-// Spawns a worker thread that advances the clock, dispatches cues, and wakes egui reliably while running.
 fn spawn_timer_worker(
     ctx: egui::Context,
     start_immediately: bool,
     initial_prefs: SavedPrefs,
     audio_tx: Sender<AudioCommand>,
     shutdown: Arc<AtomicBool>,
-) -> (Sender<TimerControl>, Receiver<TimerSnapshot>) {
+) -> (Sender<TimerControl>, Arc<Mutex<Arc<TimerSnapshot>>>) {
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<TimerControl>();
-    let (snap_tx, snap_rx) = mpsc::channel::<TimerSnapshot>();
+    let mut state = TimerWorkerState::new(start_immediately, initial_prefs);
+    state.sync_match_time(Instant::now());
+    let snapshot_slot = Arc::new(Mutex::new(Arc::new(state.snapshot())));
+    let worker_slot = Arc::clone(&snapshot_slot);
 
     thread::spawn(move || {
-        let mut state = TimerWorkerState::new(start_immediately, initial_prefs);
-        state.sync_match_time(Instant::now());
-        let _ = snap_tx.send(state.snapshot());
         ctx.request_repaint();
 
         while !shutdown.load(Ordering::Relaxed) {
@@ -744,7 +695,8 @@ fn spawn_timer_worker(
             state.dispatch_due_cues(&audio_tx);
 
             if mutated {
-                let _ = snap_tx.send(state.snapshot());
+                let next_snapshot = Arc::new(state.snapshot());
+                *worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = next_snapshot;
                 ctx.request_repaint();
             }
 
@@ -752,10 +704,9 @@ fn spawn_timer_worker(
         }
     });
 
-    (ctrl_tx, snap_rx)
+    (ctrl_tx, snapshot_slot)
 }
 
-// Picks card background, border stroke, and countdown color based on whether an event is due or imminent.
 fn event_card_colors(is_now: bool, is_imminent: bool) -> (egui::Color32, egui::Color32, egui::Color32) {
     if is_now {
         let green = egui::Color32::from_rgb(74, 222, 128);
@@ -772,7 +723,6 @@ fn event_card_colors(is_now: bool, is_imminent: bool) -> (egui::Color32, egui::C
     }
 }
 
-// Wraps a UI section in a rounded dark card frame with a thin border and consistent padding.
 fn section_frame(fill: egui::Color32, stroke: egui::Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(fill)
@@ -781,13 +731,11 @@ fn section_frame(fill: egui::Color32, stroke: egui::Color32) -> egui::Frame {
         .inner_margin(12.0)
 }
 
-// Maps an event timestamp onto its horizontal pixel position within the rolling timeline window.
 fn timeline_x(rect: egui::Rect, t: f32, start_t: f32, window_sec: f32) -> f32 {
     let frac = (t - start_t) / window_sec;
     rect.left() + frac * rect.width()
 }
 
-// Configures dark slate colors, rounded corners, and button/item spacing for a persistent side-panel window.
 fn apply_modern_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     let bg_base = egui::Color32::from_rgb(15, 19, 28);
@@ -825,19 +773,17 @@ fn apply_modern_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-// Holds UI-side state, worker channels, and the shared shutdown flag for clean exit.
 struct DeadlockTimerApp {
-    snapshot: TimerSnapshot,
+    snapshot: Arc<TimerSnapshot>,
+    snapshot_slot: Arc<Mutex<Arc<TimerSnapshot>>>,
     prefs: SavedPrefs,
     timer_tx: Sender<TimerControl>,
-    snapshot_rx: Receiver<TimerSnapshot>,
     prefs_tx: Sender<SavedPrefs>,
     audio_tx: Sender<AudioCommand>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl DeadlockTimerApp {
-    // Starts worker threads with a shared shutdown flag, then initializes UI state.
     fn new(
         cc: &eframe::CreationContext<'_>,
         start_immediately: bool,
@@ -847,7 +793,7 @@ impl DeadlockTimerApp {
         let prefs = load_prefs();
         let audio_tx = spawn_audio_thread(Arc::clone(&shutdown));
         let prefs_tx = spawn_prefs_worker();
-        let (timer_tx, snapshot_rx) = spawn_timer_worker(
+        let (timer_tx, snapshot_slot) = spawn_timer_worker(
             cc.egui_ctx.clone(),
             start_immediately,
             prefs.clone(),
@@ -855,36 +801,29 @@ impl DeadlockTimerApp {
             Arc::clone(&shutdown),
         );
         spawn_control_listener(timer_tx.clone(), Arc::clone(&shutdown));
+        let initial_snapshot =
+            Arc::clone(&snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()));
 
         Self {
-            snapshot: TimerSnapshot {
-                running: start_immediately,
-                match_time_sec: 0.0,
-                mid_boss_kills: 0,
-                events: build_default_schedule(),
-            },
+            snapshot: initial_snapshot,
+            snapshot_slot,
             prefs,
             timer_tx,
-            snapshot_rx,
             prefs_tx,
             audio_tx,
             shutdown,
         }
     }
 
-    // Consumes the newest timer snapshot published by the background timer worker.
     fn poll_snapshot(&mut self) {
-        while let Ok(latest) = self.snapshot_rx.try_recv() {
-            self.snapshot = latest;
-        }
+        let latest = Arc::clone(&self.snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()));
+        self.snapshot = latest;
     }
 
-    // Sends a control command to the background timer worker thread without blocking UI rendering.
     fn send_control(&self, ctrl: TimerControl) {
         let _ = self.timer_tx.send(ctrl);
     }
 
-    // Syncs updated preferences to the timer worker and queues a non-blocking disk write on the prefs worker.
     fn persist_prefs(&self) {
         let _ = self.prefs_tx.send(self.prefs.clone());
         let _ = self.timer_tx.send(TimerControl::UpdatePrefs(self.prefs.clone()));
@@ -892,14 +831,12 @@ impl DeadlockTimerApp {
 }
 
 impl Drop for DeadlockTimerApp {
-    // Signals background worker threads to stop as soon as the UI app struct is dropped.
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
 impl eframe::App for DeadlockTimerApp {
-    // Drains latest snapshots, schedules a 250ms fallback repaint while running, and draws the UI.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_snapshot();
         if self.snapshot.running {
@@ -909,7 +846,6 @@ impl eframe::App for DeadlockTimerApp {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
 
-            // Render the top match clock header, start/pause button, fine time nudges, and reset button.
             section_frame(
                 egui::Color32::from_rgb(24, 30, 44),
                 egui::Color32::from_rgb(52, 64, 92),
@@ -987,7 +923,6 @@ impl eframe::App for DeadlockTimerApp {
                 });
             });
 
-            // Render audio cue controls, category filter checkboxes, and one-click kill/clear timer buttons.
             section_frame(
                 egui::Color32::from_rgb(20, 25, 37),
                 egui::Color32::from_rgb(42, 52, 76),
@@ -1081,7 +1016,6 @@ impl eframe::App for DeadlockTimerApp {
                             .color(egui::Color32::from_rgb(203, 213, 225)),
                     );
 
-                    // Show the current respawn interval on the Mid Boss button based on prior kills.
                     let mid_respawn = match self.snapshot.mid_boss_kills {
                         0 => 420.0,
                         1 => 360.0,
@@ -1116,7 +1050,6 @@ impl eframe::App for DeadlockTimerApp {
                 });
             });
 
-            // Draw a rolling 10-minute timeline with minute gridlines and staggered dots for nearby events.
             section_frame(
                 egui::Color32::from_rgb(20, 25, 37),
                 egui::Color32::from_rgb(42, 52, 76),
@@ -1180,7 +1113,6 @@ impl eframe::App for DeadlockTimerApp {
                     if ev.time_sec >= start_t && ev.time_sec <= end_t {
                         let x = timeline_x(rect, ev.time_sec, start_t, window_sec);
 
-                        // Stagger markers vertically above and below the baseline when events sit within 12px.
                         let y_offset = if let Some(px) = last_x {
                             if (x - px).abs() < 12.0 {
                                 stagger_toggle = !stagger_toggle;
@@ -1213,7 +1145,6 @@ impl eframe::App for DeadlockTimerApp {
                     }
                 }
 
-                // Draw a bright vertical bar on the left edge to represent the current match time.
                 painter.line_segment(
                     [
                         egui::pos2(rect.left() + 1.0, rect.top()),
@@ -1230,7 +1161,6 @@ impl eframe::App for DeadlockTimerApp {
                     .color(egui::Color32::from_rgb(148, 163, 184)),
             );
 
-            // Render a scrollable list of active and upcoming event cards capped at 25 rows per frame.
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -1242,12 +1172,10 @@ impl eframe::App for DeadlockTimerApp {
                             continue;
                         }
                         let remaining = ev.time_sec - self.snapshot.match_time_sec;
-                        // Drop events that passed more than 5 seconds ago so recently triggered items stay visible briefly.
                         if remaining < -5.0 {
                             continue;
                         }
                         shown += 1;
-                        // Limit visible rows to 25 to keep frame rendering fast even with many dynamic timers.
                         if shown > 25 {
                             break;
                         }
@@ -1306,13 +1234,11 @@ impl eframe::App for DeadlockTimerApp {
         });
     }
 
-    // Sets the shared shutdown flag on window exit so background worker threads terminate cleanly.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
-// Handles CLI socket commands (`msg <cmd>`) before starting the eframe GUI window.
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("msg") {
@@ -1348,7 +1274,6 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    // Ensure the shutdown flag is always set when run_native returns, even on early exit paths.
     shutdown.store(true, Ordering::Relaxed);
     res
 }
