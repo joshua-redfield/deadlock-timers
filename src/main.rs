@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// High-level buckets so you can mute noisy timers mid-match without losing track of big objectives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Category {
     Jungle,
@@ -23,6 +24,7 @@ enum Category {
 }
 
 impl Category {
+    // Fixed order keeps the top filter checkboxes and config file lines predictable across runs.
     fn all() -> &'static [Category] {
         &[
             Category::Jungle,
@@ -33,6 +35,7 @@ impl Category {
         ]
     }
 
+    // Plain-text keys keep prefs.txt easy to read and hand-edit when testing on Linux.
     fn key(&self) -> &'static str {
         match self {
             Category::Jungle => "cat_jungle",
@@ -53,6 +56,7 @@ impl Category {
         }
     }
 
+    // Distinct accent colors help spot category dots on the timeline at a glance without reading labels.
     fn color(&self) -> egui::Color32 {
         match self {
             Category::Jungle => egui::Color32::from_rgb(74, 222, 128),
@@ -64,6 +68,7 @@ impl Category {
     }
 }
 
+// User-tunable audio and filter settings saved to disk between matches.
 #[derive(Debug, Clone)]
 struct SavedPrefs {
     enabled_categories: HashSet<Category>,
@@ -74,6 +79,7 @@ struct SavedPrefs {
 }
 
 impl Default for SavedPrefs {
+    // Sensible defaults turn everything on with a 30s warning so nothing catches you off guard out of the box.
     fn default() -> Self {
         let mut enabled_categories = HashSet::new();
         for &cat in Category::all() {
@@ -89,6 +95,7 @@ impl Default for SavedPrefs {
     }
 }
 
+// Commands that can arrive either from UI buttons or external keybind triggers over the socket.
 #[derive(Debug, Clone, Copy)]
 enum RemoteCommand {
     Start,
@@ -102,6 +109,7 @@ enum RemoteCommand {
     Rift,
 }
 
+// Internal messages sent from the UI/socket layer into the background timer loop.
 #[derive(Debug, Clone)]
 enum TimerControl {
     Remote(RemoteCommand),
@@ -115,6 +123,7 @@ enum TimerControl {
     UpdatePrefs(SavedPrefs),
 }
 
+// Immutable point-in-time view of match state handed to the UI without sharing mutable state.
 #[derive(Debug, Clone)]
 struct TimerSnapshot {
     running: bool,
@@ -123,6 +132,7 @@ struct TimerSnapshot {
     events: Vec<GameEvent>,
 }
 
+// Lives under XDG_RUNTIME_DIR so the socket stays per-user and avoids stale /tmp permissions.
 fn socket_file_path() -> PathBuf {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -130,6 +140,7 @@ fn socket_file_path() -> PathBuf {
     runtime_dir.join("deadlock_timers.sock")
 }
 
+// Fires a single datagram command into the running timer instance, e.g. from a Hyprland bind.
 fn send_remote_command(cmd: &str) -> Result<(), String> {
     let sock_path = socket_file_path();
     let socket = UnixDatagram::unbound()
@@ -140,9 +151,11 @@ fn send_remote_command(cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Listens for external commands on a background thread so socket reads never block UI rendering.
 fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBool>) {
     thread::spawn(move || {
         let sock_path = socket_file_path();
+        // Clean up any leftover socket file from a previous crash or unclean exit before binding.
         let _ = fs::remove_file(&sock_path);
 
         let Ok(socket) = UnixDatagram::bind(&sock_path) else {
@@ -153,6 +166,7 @@ fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBo
             return;
         };
 
+        // Short read timeout lets the loop notice shutdown requests promptly instead of hanging forever.
         let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
 
         let mut buf = [0_u8; 64];
@@ -186,10 +200,12 @@ fn spawn_control_listener(timer_tx: Sender<TimerControl>, shutdown: Arc<AtomicBo
             }
         }
 
+        // Remove the socket file on clean exit so nothing lingers on disk.
         let _ = fs::remove_file(&sock_path);
     });
 }
 
+// Follows XDG config conventions so preferences sit cleanly alongside other Linux app configs.
 fn config_file_path() -> PathBuf {
     let base_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -199,6 +215,7 @@ fn config_file_path() -> PathBuf {
     base_dir.join("deadlock_timers").join("prefs.txt")
 }
 
+// Accepts both 1/0 and true/false so hand-edited prefs files feel forgiving.
 fn parse_bool_flag(val: &str) -> Option<bool> {
     match val {
         "1" | "true" => Some(true),
@@ -207,6 +224,7 @@ fn parse_bool_flag(val: &str) -> Option<bool> {
     }
 }
 
+// Loads saved preferences on startup while clamping numbers so bad values can't break the UI.
 fn load_prefs() -> SavedPrefs {
     let mut prefs = SavedPrefs::default();
     let Ok(content) = fs::read_to_string(config_file_path()) else {
@@ -256,6 +274,7 @@ fn load_prefs() -> SavedPrefs {
     prefs
 }
 
+// Writes the current preferences out to disk when changed.
 fn write_prefs_to_disk(prefs: &SavedPrefs) {
     let path = config_file_path();
     if let Some(parent) = path.parent() {
@@ -287,10 +306,12 @@ fn write_prefs_to_disk(prefs: &SavedPrefs) {
     let _ = fs::write(path, lines.join("\n") + "\n");
 }
 
+// Coalesces rapid slider/checkbox tweaks onto a worker thread so dragging sliders never stalls the UI.
 fn spawn_prefs_worker() -> Sender<SavedPrefs> {
     let (tx, rx) = mpsc::channel::<SavedPrefs>();
     thread::spawn(move || {
         while let Ok(mut latest) = rx.recv() {
+            // Drain intermediate updates so we only write the newest state to disk.
             while let Ok(newer) = rx.try_recv() {
                 latest = newer;
             }
@@ -300,11 +321,13 @@ fn spawn_prefs_worker() -> Sender<SavedPrefs> {
     tx
 }
 
+// Formats seconds into a compact MM:SS clock string without letting negative times show up.
 fn format_mm_ss(sec: f32) -> String {
     let total = sec.max(0.0).floor() as u32;
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+// Single scheduled or dynamically logged match event shown on the timeline and list.
 #[derive(Debug, Clone)]
 struct GameEvent {
     id: usize,
@@ -334,6 +357,7 @@ impl GameEvent {
     }
 }
 
+// Three distinct cue stages so you can tell a heads-up apart from a live spawn without looking.
 #[derive(Debug, Clone, Copy)]
 enum CueType {
     PreWarn60,
@@ -346,12 +370,14 @@ struct AudioCommand {
     volume: f32,
 }
 
+// Generates a clean sine beep of a given pitch, length, and gain for cue playback.
 fn make_tone(freq: f32, ms: u64, gain: f32) -> impl Source<Item = f32> {
     SineWave::new(freq)
         .take_duration(Duration::from_millis(ms))
         .amplify(gain)
 }
 
+// Owns the rodio output stream on a dedicated thread so audio cues play cleanly without blocking the UI.
 fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
     thread::spawn(move || {
@@ -389,6 +415,7 @@ fn spawn_audio_thread(shutdown: Arc<AtomicBool>) -> Sender<AudioCommand> {
     tx
 }
 
+// Builds the baseline 60-minute match schedule before any manual kills or clears are logged.
 fn build_default_schedule() -> Vec<GameEvent> {
     let mut events = Vec::new();
     let mut id = 1;
@@ -429,6 +456,7 @@ fn build_default_schedule() -> Vec<GameEvent> {
     }
 
     for m in (10..=60).step_by(5) {
+        // Even 10-minute marks sit on Yellow and odd 5-minute marks sit on Green in the baseline rotation.
         let side = if m % 10 == 0 { "YELLOW Lane" } else { "GREEN Lane" };
         add(
             m,
@@ -439,10 +467,12 @@ fn build_default_schedule() -> Vec<GameEvent> {
         );
     }
 
+    // Sort once up front so upcoming events and timeline markers stay in chronological order.
     events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
     events
 }
 
+// Mutable timer state kept strictly on the worker thread so clock math and cue firing never race with the UI.
 struct TimerWorkerState {
     running: bool,
     accumulated_sec: f32,
@@ -464,6 +494,7 @@ impl TimerWorkerState {
             clock_epoch: now,
             match_time_sec: 0.0,
             events: build_default_schedule(),
+            // Dynamic timers start at 10,000 so they never collide with static schedule event IDs.
             next_dynamic_id: 10_000,
             prefs,
             fired_cues: HashSet::new(),
@@ -471,6 +502,7 @@ impl TimerWorkerState {
         }
     }
 
+    // Computes match time from a monotonic Instant so frame drops or slow ticks never cause clock drift.
     fn sync_match_time(&mut self, now: Instant) {
         if self.running {
             let elapsed = now.saturating_duration_since(self.clock_epoch).as_secs_f32();
@@ -500,6 +532,7 @@ impl TimerWorkerState {
         self.match_time_sec = self.accumulated_sec;
     }
 
+    // Restores the initial schedule and clears fired cues so starting a fresh match is clean.
     fn reset_match(&mut self) {
         let now = Instant::now();
         self.running = false;
@@ -511,6 +544,7 @@ impl TimerWorkerState {
         self.events = build_default_schedule();
     }
 
+    // Nudges match time forward or back when syncing to the match clock or correcting a missed call.
     fn adjust_time(&mut self, delta: f32) {
         let now = Instant::now();
         if self.running {
@@ -522,6 +556,7 @@ impl TimerWorkerState {
         }
         self.match_time_sec = self.accumulated_sec;
 
+        // Only keep cues that still sit in the past so rewinding lets upcoming alarms fire again.
         self.fired_cues.retain(|&(id, _stage)| {
             self.events
                 .iter()
@@ -546,9 +581,11 @@ impl TimerWorkerState {
             cat,
         ));
         self.next_dynamic_id += 1;
+        // Re-sort after inserting a dynamic timer so the newly added event lands in its true slot.
         self.events.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap());
     }
 
+    // Mid Boss respawn speeds up as the match goes on: 7m first, 6m second, 5m after that.
     fn log_mid_boss_kill(&mut self) {
         let mid_respawn = match self.mid_boss_kills {
             0 => 420.0,
@@ -614,6 +651,7 @@ impl TimerWorkerState {
         }
     }
 
+    // Checks upcoming enabled events and fires each warning stage at most once per event.
     fn dispatch_due_cues(&mut self, audio_tx: &Sender<AudioCommand>) {
         if !self.running {
             return;
@@ -626,6 +664,7 @@ impl TimerWorkerState {
             .flat_map(|ev| {
                 let remaining = ev.time_sec - self.match_time_sec;
                 let mut due = Vec::new();
+                // Skip the separate 60s ping when the custom warning already covers 55s or more.
                 if self.prefs.enable_60s_beep
                     && self.prefs.custom_warn_sec < 55.0
                     && remaining <= 60.0
@@ -662,6 +701,7 @@ impl TimerWorkerState {
     }
 }
 
+// Runs the match clock on a 100ms tick and publishes the newest snapshot into a shared Arc slot.
 fn spawn_timer_worker(
     ctx: egui::Context,
     start_immediately: bool,
@@ -695,6 +735,7 @@ fn spawn_timer_worker(
             state.dispatch_due_cues(&audio_tx);
 
             if mutated {
+                // Overwriting in place keeps memory bounded to one latest snapshot while unfocused.
                 let next_snapshot = Arc::new(state.snapshot());
                 *worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = next_snapshot;
                 ctx.request_repaint();
@@ -707,6 +748,7 @@ fn spawn_timer_worker(
     (ctrl_tx, snapshot_slot)
 }
 
+// Picks card fill, border, and badge colors based on whether an event is active or coming up soon.
 fn event_card_colors(is_now: bool, is_imminent: bool) -> (egui::Color32, egui::Color32, egui::Color32) {
     if is_now {
         let green = egui::Color32::from_rgb(74, 222, 128);
@@ -723,6 +765,7 @@ fn event_card_colors(is_now: bool, is_imminent: bool) -> (egui::Color32, egui::C
     }
 }
 
+// Shared card container styling so panels across the window share consistent padding and borders.
 fn section_frame(fill: egui::Color32, stroke: egui::Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(fill)
@@ -731,11 +774,13 @@ fn section_frame(fill: egui::Color32, stroke: egui::Color32) -> egui::Frame {
         .inner_margin(12.0)
 }
 
+// Maps a match timestamp into horizontal pixel coordinates across the rolling timeline bar.
 fn timeline_x(rect: egui::Rect, t: f32, start_t: f32, window_sec: f32) -> f32 {
     let frac = (t - start_t) / window_sec;
     rect.left() + frac * rect.width()
 }
 
+// Applies a dark slate palette suited for a second-monitor overlay in a dim room.
 fn apply_modern_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     let bg_base = egui::Color32::from_rgb(15, 19, 28);
@@ -773,6 +818,7 @@ fn apply_modern_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+// Top-level eframe application holding UI state and channels to background workers.
 struct DeadlockTimerApp {
     snapshot: Arc<TimerSnapshot>,
     snapshot_slot: Arc<Mutex<Arc<TimerSnapshot>>>,
@@ -815,6 +861,7 @@ impl DeadlockTimerApp {
         }
     }
 
+    // Grabs a cheap Arc pointer to the latest snapshot so drawing never copies the event vector.
     fn poll_snapshot(&mut self) {
         let latest = Arc::clone(&self.snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()));
         self.snapshot = latest;
@@ -831,6 +878,7 @@ impl DeadlockTimerApp {
 }
 
 impl Drop for DeadlockTimerApp {
+    // Signals background threads to wind down as soon as the app struct is dropped.
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
@@ -839,6 +887,7 @@ impl Drop for DeadlockTimerApp {
 impl eframe::App for DeadlockTimerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_snapshot();
+        // Keep a periodic wakeup while running so the clock and countdowns stay smooth without busy-spinning.
         if self.snapshot.running {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -846,6 +895,7 @@ impl eframe::App for DeadlockTimerApp {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
 
+            // Top clock bar with match status, big MM:SS readout, fine adjustments, and start/pause.
             section_frame(
                 egui::Color32::from_rgb(24, 30, 44),
                 egui::Color32::from_rgb(52, 64, 92),
@@ -923,6 +973,7 @@ impl eframe::App for DeadlockTimerApp {
                 });
             });
 
+            // Controls bar grouping audio cues, category visibility filters, and quick objective log buttons.
             section_frame(
                 egui::Color32::from_rgb(20, 25, 37),
                 egui::Color32::from_rgb(42, 52, 76),
@@ -1016,6 +1067,7 @@ impl eframe::App for DeadlockTimerApp {
                             .color(egui::Color32::from_rgb(203, 213, 225)),
                     );
 
+                    // Button label reflects the actual respawn length for the next Mid Boss kill rather than a fixed guess.
                     let mid_respawn = match self.snapshot.mid_boss_kills {
                         0 => 420.0,
                         1 => 360.0,
@@ -1050,6 +1102,7 @@ impl eframe::App for DeadlockTimerApp {
                 });
             });
 
+            // Rolling 10-minute lookahead strip showing upcoming spawns along minute gridlines.
             section_frame(
                 egui::Color32::from_rgb(20, 25, 37),
                 egui::Color32::from_rgb(42, 52, 76),
@@ -1113,6 +1166,7 @@ impl eframe::App for DeadlockTimerApp {
                     if ev.time_sec >= start_t && ev.time_sec <= end_t {
                         let x = timeline_x(rect, ev.time_sec, start_t, window_sec);
 
+                        // Alternate markers vertically when two spawns fall close together so dots stay readable.
                         let y_offset = if let Some(px) = last_x {
                             if (x - px).abs() < 12.0 {
                                 stagger_toggle = !stagger_toggle;
@@ -1145,6 +1199,7 @@ impl eframe::App for DeadlockTimerApp {
                     }
                 }
 
+                // Bright vertical cursor on the left edge anchors the track to the live match clock.
                 painter.line_segment(
                     [
                         egui::pos2(rect.left() + 1.0, rect.top()),
@@ -1161,6 +1216,7 @@ impl eframe::App for DeadlockTimerApp {
                     .color(egui::Color32::from_rgb(148, 163, 184)),
             );
 
+            // Scrollable feed of imminent and upcoming events capped at 25 rows to keep rendering snappy.
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -1172,6 +1228,7 @@ impl eframe::App for DeadlockTimerApp {
                             continue;
                         }
                         let remaining = ev.time_sec - self.snapshot.match_time_sec;
+                        // Drop events more than five seconds past so just-triggered items linger briefly.
                         if remaining < -5.0 {
                             continue;
                         }
@@ -1234,6 +1291,7 @@ impl eframe::App for DeadlockTimerApp {
         });
     }
 
+    // Ensures background threads stop cleanly when closing via the window manager.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
@@ -1241,6 +1299,7 @@ impl eframe::App for DeadlockTimerApp {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Handle CLI subcommands like `msg` first and exit immediately instead of opening a window.
     if args.get(1).map(|s| s.as_str()) == Some("msg") {
         let Some(cmd) = args.get(2) else {
             eprintln!("Usage: deadlock_timers msg <command>");
@@ -1274,6 +1333,7 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
+    // Final safety flip after the event loop returns so no worker thread can outlive main.
     shutdown.store(true, Ordering::Relaxed);
     res
 }
